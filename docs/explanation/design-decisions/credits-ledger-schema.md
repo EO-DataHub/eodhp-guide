@@ -5,7 +5,7 @@ tags:
   - workspaces
 last_reviewed:
 reviewed_by:
-review_notes: "Migrated from the standalone accounting and billing repository; not yet reviewed in the guide. Updated 2026-10-21 against shipped code."
+review_notes: "Migrated from the standalone accounting and billing repository; not yet reviewed in the guide. Updated 2026-10-21 against shipped code, and 2026-12-16 for the credit status work (T16)."
 ---
 # Credits and ledger — schema design
 
@@ -21,7 +21,7 @@ New tables follow the patterns already in `accounting_service/models.py`:
 - Money-shaped and credit-shaped values are `Decimal`. Measured quantities stay `float`, matching `BillingEvent.quantity`.
 - `workspace` is a plain string with **no foreign key**, following the reasoning in `BillingEvent`'s docstring: messages from the workspace service may arrive late or never, and losing a transaction is worse than holding a dangling reference.
 - There is no driver branching. The service and its tests are PostgreSQL only, so DDL and SQL are written for PostgreSQL and nothing else. `models.py` used to carry five `is_sqlite()` branches, including two entirely separate implementations of the day and month aggregation; they are gone.
-- Constrained value sets are PostgreSQL enums, reached through the same `sa_type=` route the timestamp factory uses: `SQLModelField(sa_type=sa.Enum(TransactionType))`. This covers `transaction_type`, `correction_batch.kind` and `budget_breach_notification.level`. The service is committed to PostgreSQL in production, and an enum rejects an invalid value at write time rather than at read time.
+- Constrained value sets are PostgreSQL enums, reached through the same `sa_type=` route the timestamp factory uses: `SQLModelField(sa_type=sa.Enum(TransactionType))`. This covers `transaction_type`, `correction_batch.kind`, `allowance_override_change.kind` and the credit statuses. The service is committed to PostgreSQL in production, and an enum rejects an invalid value at write time rather than at read time.
 - Constraint names come from the naming convention on `SQLModel.metadata`, which `models.py` replaces at import, so new tables need no explicit names for indexes, foreign keys or primary keys. Check constraints are the exception and must be named — see *Constraint naming* below. Constraints and indexes go in `__table_args__` on the table class.
 - `models.py` re-exports that metadata as a module-level `metadata`, and `alembic/env.py` imports it from there. This is deliberate and load-bearing: defining the table classes is what populates the metadata, so `target_metadata = SQLModel.metadata` in `env.py` left the import of `models` unused, an automated import cleanup removed it, and autogenerate then reported every table as removed. Do not replace that import with a direct reference to `SQLModel.metadata`.
 - A table class and its API response share a base only where the two shapes are identical: `ThingBase(SQLModel)` holds the fields, `Thing(ThingBase, table=True)` is the table, and `ThingAPIResult(ThingBase)` is the response. Where a response deliberately differs from what is stored, it has no shared base and maps the difference itself. Two traps came out of doing this: a field the response redeclares must be redeclared without the base's `default_factory`, or it becomes optional in the OpenAPI schema, and a docstring on the response class is published as the endpoint's description.
@@ -252,7 +252,7 @@ So the `credits` column is an unconstrained `NUMERIC` with no precision or scale
 
 **Both `occurred_at` and `recorded_at`.** Period filters want when the usage happened; audit and reconciliation want when the system learned about it. A back-filled event carries an old `occurred_at` and a recent `recorded_at`. Collapsing them into one column makes both queries wrong.
 
-**`user` denormalised rather than joined.** `BillingEvent` already holds the user, so this column duplicates it. The duplication is worth it because per-user budgets and the per-user ledger filter both need it, and because a grant has no billing event to join through — under a join, grants would have no user at all. Debits copy the value at pricing time; grants leave it null, which marks them as pool-wide.
+**`user` denormalised rather than joined.** `BillingEvent` already holds the user, so this column duplicates it. The duplication is worth it because the per-user ledger filter needs it, as would a future per-user budget (D5), and because a grant has no billing event to join through — under a join, grants would have no user at all. Debits copy the value at pricing time; grants leave it null, which marks them as pool-wide.
 
 **Policy and category on every row.** Together with quantity, these make each row replayable: the charge can be recomputed from first principles months later, which is what the explainable-pricing endpoint, the audit log, and historical re-pricing all depend on.
 
@@ -280,19 +280,23 @@ A reversal reuses the **original** policy version, because fixing a wrong quanti
 
 Only a `hub_admin` may write to this table.
 
-## Budgets and breach
+## Allowance and credit status
 
-**`workspace_budget`** — `uuid`, `workspace` (str), `user` (UUID, null), `limit_credits` (Decimal, the permitted negative balance), `warn_at_credits` (Decimal, where the warning fires), `alerts_enabled` (bool), `per_user_budgets_enabled` (bool, meaningful on the workspace row only), `updated_at`, `updated_by`. Unique on `(workspace, user)`.
+Built in T16. These replace the `workspace_budget` and `budget_breach_notification` tables this section first proposed. D4 and D5 explain why, and [ADR 0001](https://github.com/EO-DataHub/accounting-service/blob/main/docs/adr/0001-allowance-is-platform-credit-not-owner-budget.md), [ADR 0002](https://github.com/EO-DataHub/accounting-service/blob/main/docs/adr/0002-credit-status-transitions-via-outbox.md) and [ADR 0003](https://github.com/EO-DataHub/accounting-service/blob/main/docs/adr/0003-explicit-settle-call.md) in `accounting-service` record the decisions. All three tables are append-only, and each orders its rows by `recorded_at`, which defaults to `clock_timestamp()` so rows written in one transaction do not tie.
 
-One budget per workspace, with optional per-user thresholds drawing on the same pool (D5). The row with a null `user` is the workspace-wide limit; rows naming a user are overrides, and the workspace row's `per_user_budgets_enabled` switches the whole per-user mechanism off without deleting the overrides.
+**`default_allowance_change`** — `uuid`, `allowance` (Decimal, 0 or more, never null), `reason` (str, not blank), `created_by` (UUID, null), `recorded_at`.
 
-There is no `item_id`. Every SKU draws on one pool, so no budget is held per resource type and no grouping of SKUs is needed. Per-SKU reporting is unaffected, because it aggregates the ledger's `sku` directly.
+One row per change to the default allowance. The latest row is the default in force. The migration that created the table seeds the first row, 100 credits with no `created_by`. Every later row names the `hub_admin` who made it.
 
-Configured by the workspace owner. Per D11 the check names a minimum tier rather than a boolean. The `admin` tier now exists, courtesy of PR 53 on `eodhp-workspace-services`, so admitting admins here means changing one constant. Whether to do so is an open decision.
+**`allowance_override_change`** — `uuid`, `workspace` (str), `kind` (`set`, `unlimited` or `removed`), `allowance` (Decimal, set only when `kind` is `set`), `reason`, `created_by` (UUID, null), `recorded_at`. Indexed on `(workspace, recorded_at)`.
 
-**`budget_breach_notification`** — `uuid`, `workspace`, `user` (UUID, null for a workspace-wide breach), `breached_at`, `published_at`, `level` (`warning` or `limit`), `balance_at_breach` (Decimal).
+One row per change to a workspace's override. The workspace's latest row decides its allowance: an amount for `set`, none for `unlimited`, and the default for `removed` or when there is no row. `kind` tells `unlimited` and `removed` apart, so a null `allowance` never has to mean both.
 
-Append-only. It stops the same breach being published on every subsequent billing event, and it gives the audit log a record of what was published and when. Nothing consumes the published message yet (D9).
+**`credit_status_transition`** — `uuid`, `workspace`, `status` and `previous_status` (`in_credit`, `in_allowance` or `overdrawn`, never equal), `balance` (Decimal), `allowance` (Decimal, null when unlimited), `recorded_at`, `published_at` (null until sent), `resend_requested_at` (null unless a resend is waiting). Indexed on `(workspace, recorded_at)`, and partially on `recorded_at` for the rows the relay still has to send.
+
+One row per change of a workspace's credit status. The latest row is the current status, and a workspace with no row is in credit. Every writer of a balance or an allowance works the status out again before it commits, under a per-workspace advisory lock, and writes a row only when the status changes. The row is also the outbox: the ingester's relay sends it to Pulsar and sets `published_at` (D9).
+
+The ledger's `(workspace, recorded_at)` index includes `credits`, so the balance read that every debit now makes is an index-only scan.
 
 ## Balance
 
@@ -344,7 +348,7 @@ included, not from the clock. `recorded_at` defaults to `func.now()`, which is t
 timestamp, so rows written together share it and a cut at that instant would drop all of them
 from the delta.
 
-Snapshots are keyed the same way budgets are, because budgets are what need a fast balance read. The null-user row serves the workspace balance endpoint; per-user rows serve per-user threshold checks.
+Snapshots are keyed by `(workspace, user-or-null)`. The null-user row serves the workspace balance endpoint and the credit status check that every write now makes. Per-user rows were meant for per-user budget thresholds, which are deferred to the future budget feature (D5).
 
 The snapshot is an optimisation, not a source of truth: the ledger alone always gives the right answer, and a snapshot can be rebuilt or discarded at any time. Snapshots must be keyed on `recorded_at` rather than `occurred_at`, or a backfilled event with an old `occurred_at` would be excluded from both the snapshot and the delta and vanish from the balance.
 
@@ -455,6 +459,6 @@ Corrections and re-pricing (D7, D8) have no proposed endpoint. Both are `hub_adm
 ## Open items
 
 - The storage-billing decision still gates the charging cycle for storage SKUs. The schema does not depend on it: storage debits are ordinary rows whose `occurred_at` spans the charged period.
-- Reconciliation and backfill remain undesigned. `recorded_at` and the `occurred_at`/`recorded_at` split exist to support it, and `budget_breach_notification` gives it somewhere to record retrospective breaches, but nothing detects a gap yet.
+- Reconciliation and backfill remain undesigned. `recorded_at` and the `occurred_at`/`recorded_at` split exist to support it, but nothing detects a gap yet. A backfilled debit that changes a workspace's credit status records a transition like any other write.
 - Who may read a workspace's balance and usage. The frontend proposal's tables say "any member" for both, but its own open questions still ask whether usage should be restricted to admins. The tier mechanism in D11 makes this a one-constant change per endpoint, so it does not block implementation.
 - Whether a caller should see every category multiplier or only the one their own workspace prices under. Tracked in the [scoping note](credits-ledger-scoping.md).

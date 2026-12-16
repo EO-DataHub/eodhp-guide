@@ -5,7 +5,7 @@ tags:
   - workspaces
 last_reviewed:
 reviewed_by:
-review_notes: "Migrated from the standalone accounting and billing repository; not yet reviewed in the guide. Updated 2026-10-21 against shipped code."
+review_notes: "Migrated from the standalone accounting and billing repository; not yet reviewed in the guide. Updated 2026-10-21 against shipped code, and 2026-12-16 for the credit status work (T16)."
 ---
 # Credits and ledger — design decisions
 
@@ -24,7 +24,7 @@ Four authorisation tiers exist now that PR 53 on `eodhp-workspace-services` has 
 | Tier | How it is established | Credit permissions |
 |---|---|---|
 | `hub_admin` | Keycloak realm role, short-circuits all checks (`api/services/utils.go:68`) | Grant credits, issue reversals, re-price history, set a workspace's category |
-| Workspace owner | The `workspaces-owned` JWT claim, which `accounting-service` already reads (`app/authz.py:58-73`). The Go service derives the same fact from account ownership (`IsUserAccountOwner`, `api/services/utils.go:88`) | Configure the workspace's budget and thresholds |
+| Workspace owner | The `workspaces-owned` JWT claim, which `accounting-service` already reads (`app/authz.py:58-73`). The Go service derives the same fact from account ownership (`IsUserAccountOwner`, `api/services/utils.go:88`) | Configure the workspace's own budget, once that feature exists (D5) |
 | Workspace admin | The `workspace_admins` table in `eodhp-workspace-services`, reaching this service as a `workspaces-admin` JWT claim (D11) | Undecided. See D11 |
 | Member | In the workspace's Keycloak group | Read balance and usage |
 
@@ -54,23 +54,37 @@ This collapses three task-list items into one mechanism: tasks 3, 7, and 8 becom
 
 ## 4. Enforcement is eventually consistent, and warns only
 
-When a workspace crosses a threshold, `accounting-service` publishes a breach message to Pulsar. Nothing is blocked. No caller waits on `accounting-service` before starting work.
+When a workspace's credit status changes, `accounting-service` publishes a credit status transition to Pulsar. Nothing is blocked. No caller waits on `accounting-service` before starting work.
+
+A workspace has one of three credit statuses (eodhp-sparkgeo-pm#219):
+
+| Status | Balance |
+|---|---|
+| `in_credit` | 0 or more |
+| `in_allowance` | Below 0, but not below minus the allowance (D5) |
+| `overdrawn` | Below minus the allowance |
+
+Zero is the warning point, and the allowance is the buffer. A user hears that they are in allowance while there is still room to top up.
 
 The primary users are academics spending against grant budgets, not anonymous members of the public, so the goal is to help someone avoid overspending rather than to prevent abuse. Two details of the original requirements point the same way: a *negative*-balance limit accepts overshoot by construction, and the pre-execution cost estimate (task 10) is advisory. Integrity effort belongs on metering accuracy, not on fraud prevention.
 
 A synchronous gate was rejected because it makes `accounting-service` a hard dependency of all compute provisioning, with an unattractive choice when it is unavailable: fail open and overspend, or fail closed and halt the platform.
 
-The Pulsar seam is built now even though nothing blocks. Adding "refuse new provisioning" later means writing a consumer, not reworking the ledger.
+**Amended 2026-12: a future block reads status over HTTP, not from Pulsar.** This decision first expected a block to consume the Pulsar message. The suspension design (eodhp-sparkgeo-pm#247) instead has OPAL poll an endpoint for each workspace's status. That endpoint reads the latest recorded transition, so the database, not the topic, is the source of truth for enforcement. The topic is for notifications. [ADR 0002 in `accounting-service`](https://github.com/EO-DataHub/accounting-service/blob/main/docs/adr/0002-credit-status-transitions-via-outbox.md) records the outbox that writes and publishes the transitions.
 
-## 5. One budget per workspace, with optional per-user thresholds
+## 5. One allowance per workspace, set by a hub admin
 
-A workspace has one configurable negative-balance limit. Every SKU draws on the same pool. On top of that, a workspace may set a default per-user threshold and per-user overrides, and switch per-user budgets off entirely.
+**Amended 2026-12 by [ADR 0001 in `accounting-service`](https://github.com/EO-DataHub/accounting-service/blob/main/docs/adr/0001-allowance-is-platform-credit-not-owner-budget.md).** This section first gave each workspace an owner-configured budget with per-user thresholds. What was built is an *allowance*: how far below zero a workspace's balance may go before it is overdrawn. It is platform credit that a `hub_admin` grants, not a spending limit an owner sets.
 
-**This supersedes the earlier decision to hold limits per resource type.** That decision was taken to keep the information-preserving direction open, on the reasoning that collapsing many limits into one is easier than splitting one into many. The frontend design settled on a single workspace figure, so the collapse is now being made — in the direction that was deliberately kept cheap.
+- A default allowance applies to every workspace. A migration seeded it at 100 credits.
+- A `hub_admin` can give one workspace an override: an amount, or unlimited. An unlimited workspace is never overdrawn, but it is still in allowance below zero.
+- Every change needs a reason and records who made it. The history is append-only, so a removed override stays on record.
+
+An owner's own budget, and per-user thresholds, are deferred to a separate budget feature. A threshold above zero belongs to that feature, not to the credit status (D4).
+
+**Per-type limits stay superseded.** An earlier decision held limits per resource type, to keep the information-preserving direction open. The frontend design settled on a single workspace figure, so the collapse was made in the direction that was deliberately kept cheap. Every SKU draws on the same pool.
 
 Per-type *attribution* survives regardless, because ledger rows carry `sku`. Per-type reporting and filtering (task 12) are unaffected. What is given up is per-type *limits*, and with them the ability to warn that one resource class is consuming a budget intended for another.
-
-The budget key becomes `(workspace, user-or-null)`, where the null-user row is the workspace-wide limit and the others are per-user overrides. No concept of grouping SKUs is needed: an earlier reconciliation considered grouping CPU and GPU into a "compute" budget, and a single pool removes the requirement entirely.
 
 ## 6. Category multipliers are policy; category assignment is operational fact
 
@@ -106,13 +120,24 @@ This is possible only because of decisions 3 and 6. Re-pricing needs quantity, c
 
 ## 9. Notification delivery is out of scope
 
-`accounting-service` publishes a threshold-breach message stating the fact: workspace, resource type, threshold, balance, and timestamp. It does not send email and does not resolve recipients.
+`accounting-service` publishes facts, not notifications. Each message is a `WorkspaceCreditStatusTransition` (`eodhp-utils` v0.1.16) on the `workspace-credit-status-transitions` topic, keyed by workspace:
 
-**No subsystem consumes this message yet.** The message is fired into the void, and something must be written to catch it. That subsystem is undesigned and outside this piece of work. Until it exists, warn-only enforcement has no visible effect on a user, which matters because the notification *is* the control.
+| Field | Value |
+|---|---|
+| `uuid` | The transition's ID. A resend repeats it |
+| `workspace` | The workspace name |
+| `status`, `previous_status` | The status entered and the status left |
+| `balance` | The balance at the transition, an unrounded decimal string |
+| `allowance` | The allowance in force, a decimal string, or null when unlimited |
+| `at` | When the transition was recorded, ISO 8601 in UTC |
 
-Recipient resolution belongs to that future consumer. `accounting-service` holds no user identities or email addresses; Keycloak and `eodhp-workspace-services` do. `eodhp-workspace-services` already sends email through AWS SES for account approval and denial (`api/services/accounts.go:314-406`), which is the nearest existing precedent.
+Delivery is at least once and ordered per workspace. The message does not send email and names no recipients. The [plan in `accounting-service`](https://github.com/EO-DataHub/accounting-service/blob/main/docs/plans/credit-status-transitions.md) is the full contract, with its guarantees.
 
-This makes `accounting-service` a Pulsar producer for the first time. It is consume-only today: every `process_payload` in `accounting_service/ingester/messager.py` returns an empty action list, and the service holds no producer. The breach message therefore adds producer configuration, a topic in the Pulsar deployment, and a message schema. The schema belongs with the others in `eodhp-utils`, which every pipeline component depends on, so the addition is a change to a shared contract library rather than a change local to this service.
+**Amended 2026-12.** The message first carried a resource type and a threshold. D5 removed per-type limits, so the resource type is gone, and `previous_status` lets a consumer tell "just went below zero" from "partly topped up" without keeping its own state. A consumer is being built by another developer. It was undesigned when this section was first written.
+
+Recipient resolution belongs to the consumer. `accounting-service` holds no user identities or email addresses; Keycloak and `eodhp-workspace-services` do. `eodhp-workspace-services` already sends email through AWS SES for account approval and denial (`api/services/accounts.go:314-406`), which is the nearest existing precedent.
+
+This made `accounting-service` a Pulsar producer for the first time. A relay thread in the ingester sends each transition after the transaction that recorded it commits, so a crash cannot lose one. The API and `billing-admin` hold no producer: their transitions wait for the relay's next tick.
 
 ## 10. Usage with no applicable policy is priced under the earliest policy
 
@@ -150,7 +175,7 @@ That endpoint should mirror `isUserWorkspaceAuthorized`'s own semantics and incl
 
 Because the mapper reads the API at token issue, revoking admin takes effect on the next token refresh. A cached copy fed over Pulsar, which is how this service receives its other cross-service data, would hold stale authorisation for as long as the message lagged. Stale authorisation is a worse failure than stale pricing, so the claim is the right mechanism here even though it breaks the pattern used elsewhere in the service.
 
-**Whether the credit endpoints admit the admin tier is an open decision.** PR 53 gives admins linked-account management, which is billing-adjacent and argues for letting them configure budgets. Nothing in the credit design depends on the answer: each endpoint names a minimum tier, so the change is one constant per endpoint.
+**Whether the credit endpoints admit the admin tier is an open decision.** PR 53 gives admins linked-account management, which is billing-adjacent and argues for letting them configure the future owner budget (D5). The allowance writes do not need the answer: only a `hub_admin` can change an allowance. Nothing in the credit design depends on the answer: each endpoint names a minimum tier, so the change is one constant per endpoint.
 
 Reads of the pricing policy require a valid token and no workspace membership check, since the policy is platform-wide. `/accounting/skus` and `/accounting/prices` took no token at all when this was written, so the values derived from the policy were publicly reachable. As built: both now require a token through the `require_token` dependency, as every endpoint does, and `/accounting/prices` serves credits rather than pounds.
 
@@ -195,5 +220,5 @@ A third item was not a defect but a gap: the config loader was a bare `yaml.safe
 - The storage-billing decision referenced by task 6. Decision 4 and the windowing finding reduce its scope, but the charging cycle and proration rules are still undecided.
 - Reconciliation and backfill for missed billing events. Deduplication on event UUID prevents double-charging, but nothing detects gaps from ingester downtime, consumer lag, or a dropped message. The unmetered-deletion defect above is one instance of the same class.
 - Whether reading a balance is available to every member of a workspace or to the workspace admin alone. Answered in code as `MinTier.MEMBER`: any member can read the balance, the ledger and usage.
-- Which credit endpoints admit the workspace admin tier now that PR 53 makes it real. Budget configuration is the likeliest candidate. See D11.
+- Which credit endpoints admit the workspace admin tier now that PR 53 makes it real. The future owner budget (D5) is the likeliest candidate. See D11.
 - How often a calibration pass is expected to run. This affects how much tooling the policy-version mechanism deserves, not whether it is correct.

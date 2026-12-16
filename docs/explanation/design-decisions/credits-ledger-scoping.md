@@ -5,7 +5,7 @@ tags:
   - workspaces
 last_reviewed:
 reviewed_by:
-review_notes: "Migrated from the standalone accounting and billing repository; not yet reviewed in the guide. Updated 2026-10-21 against shipped code."
+review_notes: "Migrated from the standalone accounting and billing repository; not yet reviewed in the guide. Updated 2026-10-21 against shipped code, and 2026-12-16 for the credit status work (T16)."
 ---
 # Credits, ledger, and account system — implementation tasks
 
@@ -157,13 +157,13 @@ Parked on 2026-09-21. A system upstream verifies tokens before they reach the ba
 
 As built: T21 shipped in PRs #57 and #58 (merged 2026-09-22 and 2026-09-23). The question above was answered by testing it: a forged token sent from a workspace notebook to the service's internal address was accepted and read a real workspace's balance. See *Token verification* below for what shipped and what did not.
 
-Wave 5 still has no date, and T15 to T19 are not started. With T21 done, nothing in this note blocks them.
+Wave 5 still has no date. T16 is done; T15 and T17 to T19 are not started. With T21 done, nothing in this note blocks them.
 
 | ID | Task | Est | Notes |
 |---|---|---|---|
 | T21 | Verify JWT signatures | 1.5d | Done. `decode_jwt_token` (`app/authz.py:115-131`) verifies the signature and audience. It used to pass `verify_signature: False`. See *Token verification* below |
 | T15 | Credit grants | 1d | The request body is `{amount, reason}`. The frontend proposal offers `{amount}` alone, and a grant row carries `created_by` and `reason` for the audit log |
-| T16 | Budget model and breach publication | 2d | Budgets keyed `(workspace, user-or-null)` (D5). A breach publishes a Pulsar message and blocks nothing (D4). This makes the service a Pulsar producer for the first time and needs a message schema added to `eodhp-utils`, so it touches a shared contract |
+| T16 | Allowance and credit status transitions | 2d | Done 2026-12-16, in eight stages (`accounting-service` PRs #82 to #87, #90 and #91, and `eodhp-utils` v0.1.16). Re-scoped from budgets and breaches: a `hub_admin`-set allowance with a default of 100 (D5), three credit statuses, and a transition published to Pulsar through an outbox that blocks nothing (D4, D9). The [plan](https://github.com/EO-DataHub/accounting-service/blob/main/docs/plans/credit-status-transitions.md) holds the message contract and the acceptance criteria |
 | T17 | Corrections and reversals | 2d | A reversal is a new row referencing the original, sharing a `correction_batch_id`. A reversal reuses the original policy version (D7) |
 | T18 | Historical re-pricing runner | 1.5d | Reads quantity and category from each affected row, applies the corrected policy, and writes a reversal and a fresh charge in one batch (D8) |
 | T19 | Audit log | 1.5d | Covers ledger writes and policy changes. Reversals are invisible in the usage endpoints (D12), so this is the only place a correction appears as an event |
@@ -216,7 +216,7 @@ What it should group by, whether it reports credits or quantities, and whether i
 
 **GPU metering.** No longer excluded. `billing-collector` PR #15 emits `gpu-seconds`, and `products-prices-config.yaml` and each environment's `products-prices-patch.yaml` in `eodhp-argocd-deployment` now define and price it. It needed no change in this service.
 
-**The breach-message consumer.** T16 publishes a message that nothing reads. D9 puts delivery out of scope, and the consuming subsystem is undesigned. Until it exists, warn-only enforcement has no visible effect on a user, which matters because the warning is the whole control.
+**The credit status consumer.** T16 publishes a credit status transition, and D9 puts delivery out of scope. Another developer is building the consumer that tells users. Until it is deployed, warn-only enforcement has no visible effect on a user, which matters because the warning is the whole control.
 
 **Payment and invoicing.** Credits are the unit of account and nothing converts them to money (D2). Buying credits is out of scope: a user asks a hub admin, who grants them (T15).
 
@@ -239,7 +239,7 @@ The source spreadsheet and the other two design notes cite the original numberin
 | 8 | Store the resolved policy version per transaction | T8 (a column on the ledger table) |
 | 9 | Audit log for ledger and policy changes | T19 |
 | 10 | Pre-execution cost estimate | T14 |
-| 11 | Budget and threshold model | T16 |
+| 11 | Budget and threshold model | T16, as an allowance and credit status. The owner budget is deferred (D5) |
 | 12 | Usage query filters | T12 |
 
 Task 2b was sized for the risk of a mutable balance column under concurrent writes. An append-only ledger read by aggregation has no such column, so T10 carries none of that risk.
@@ -250,9 +250,9 @@ The earlier version of this document listed eight gaps. Six are now closed by a 
 
 | Gap | Outcome |
 |---|---|
-| Threshold enforcement had no task | D4 makes the breach message the whole control. T16 |
+| Threshold enforcement had no task | D4 makes the credit status transition the whole control. T16 |
 | No reversal or correction type | D7. T17 |
-| No alerting on breach | D4 and D9. Published by T16, consumer out of scope |
+| No alerting on breach | D4 and D9. Published by T16. The consumer is out of scope and being built separately |
 | Versioning asymmetry between price and category | D6 pins the resolved category on every ledger row |
 | The exchange rate had no consumer | Confirmed, and it never acquired one. Removed 2026-09-08 with `billing_item_price`; see the revision to D2 |
 | Access control was not stated per endpoint | D11. T1 |
@@ -260,13 +260,13 @@ The earlier version of this document listed eight gaps. Six are now closed by a 
 
 Two remain open:
 
-- **Reconciliation and backfill.** Deduplication stops double-charging but nothing detects a gap from ingester downtime, consumer lag or a dropped message. The `occurred_at` and `recorded_at` split exists to support this, and `budget_breach_notification` gives it somewhere to record a retrospective breach. The unmetered final hour after a resource is deleted (`ingester/messager.py:175-178`) is one instance of the same class. **The backfill half now has a tool.** `billing-admin recharge` finds events recorded without a debit - the three cases T9 logs and moves past - and charges each by the policy `resolve` picks for its `event_start`, so a backfilled debit matches what the ingester would have written. Dry run by default; `--commit` writes. It is safe to re-run and safe to interrupt: the ledger's partial unique index rather than a check-then-insert is what stops a second debit, and it only ever writes a first one - changing an existing charge is the reversal path (D8, T17, T18). What prompted it was the test database holding 1.46M unpriced events against 206 charged, spanning sixteen months, which the usage reads coalesced to zero credits and so showed as free rather than as unpriced. **Detection is still missing**: the command has to be told to look, and nothing tells it.
+- **Reconciliation and backfill.** Deduplication stops double-charging but nothing detects a gap from ingester downtime, consumer lag or a dropped message. The `occurred_at` and `recorded_at` split exists to support this. A backfilled debit that changes a workspace's credit status records a transition like any other write. The unmetered final hour after a resource is deleted (`ingester/messager.py:175-178`) is one instance of the same class. **The backfill half now has a tool.** `billing-admin recharge` finds events recorded without a debit - the three cases T9 logs and moves past - and charges each by the policy `resolve` picks for its `event_start`, so a backfilled debit matches what the ingester would have written. Dry run by default; `--commit` writes. It is safe to re-run and safe to interrupt: the ledger's partial unique index rather than a check-then-insert is what stops a second debit, and it only ever writes a first one - changing an existing charge is the reversal path (D8, T17, T18). What prompted it was the test database holding 1.46M unpriced events against 206 charged, spanning sixteen months, which the usage reads coalesced to zero credits and so showed as free rather than as unpriced. **Detection is still missing**: the command has to be told to look, and nothing tells it.
 - **The real-money funding boundary.** D2 defers it. T15 is an admin lever with no payment behind it.
 
 ## Open items
 
 - Whether `hub_admin` should override every tier, including on endpoints that exist now. Answered: it does. `allow_hub_admin` is gone, and `workspace_authz` lets `hub_admin` through before any tier check (`app/authz.py:82-83`).
-- Which credit endpoints admit the workspace admin tier. Budget configuration (T16) is the likeliest candidate, since PR 53 already gives admins linked-account management. One constant per endpoint, so it does not block T1.
+- Which credit endpoints admit the workspace admin tier. The future owner budget (D5) is the likeliest candidate, since PR 53 already gives admins linked-account management. The allowance writes T16 built are `hub_admin` only. One constant per endpoint, so it does not block T1.
 - Whether PR 53 would carry the `GET /api/workspaces?admin` filter that T20 needs. Answered: it did not, and PR 54 added the filter as a follow-up. T20 now waits only on the client scope.
 - Whether `accounting-service` can be reached from inside the cluster without passing through oauth2-proxy. If it can, T21 is not hardening but a fix, and its priority changes. Answered: it can, as PR #57 found, and T21 has shipped.
 - Which audience values appear in the tokens that reach this service. T21 cannot be finished without them, and they cannot be read reliably from either `realms.yaml` or the existing consumer. Answered: `eodh` and `eodh-workspaces` (PR #58).
