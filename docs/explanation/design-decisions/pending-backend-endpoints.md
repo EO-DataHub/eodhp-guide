@@ -12,7 +12,7 @@ review_notes: "Proposal for client review. Updated 2026-10-21 against shipped co
 
 A flat, scannable list of every backend endpoint grouped by the frontend pages it is needed by.
 
-This started as a proposal. The Status column says what has shipped as of 2026-10-21: **Built**, **Not built**, or **Built differently**, with a note on how. Paths are as the UI calls them, through the `/api` gateway prefix.
+This started as a proposal. The Status column says what has shipped as of 2026-10-21, and as of 2026-12-16 for the accounting endpoints: **Built**, **Not built**, or **Built differently**, with a note on how. Paths are as the UI calls them, through the `/api` gateway prefix.
 
 Two different kinds of "admin" appear below — don't conflate them. Owner/admin/member are roles _within one workspace_ (see the Members section). `hub_admin` is a separate, platform-wide role (assigned in Keycloak, not per-workspace) that can act across every workspace on the platform — it's what gates the Workspace category, Workspace integrations, and Platform admin usage endpoints.
 
@@ -52,7 +52,7 @@ As built, the allowed values come from the workspace service's configuration (`w
 | Method | Path | Request body | Description | Auth | Status |
 | ------ | ---- | ------------ | ----------- | ---- | ------ |
 | GET | `/api/admin/workspaces` | – | Returns every workspace on the platform, regardless of the caller's own membership | `hub_admin` | Not built |
-| GET | `/api/accounting/workspaces` | – | Every workspace the accounting service knows of, including idle ones, with its balance, billing account, pricing category (the one it is charged under, which is the policy default where none is assigned or the assigned one has no multiplier), the category as assigned (`assigned_category`) and net credits granted. Whole list, no parameters; filtering by balance is left to the UI | `hub_admin` | Built (`accounting-service` PR #67, merged 2026-11-02) |
+| GET | `/api/accounting/workspaces` | – | Every workspace the accounting service knows of, including idle ones, with its balance, billing account, pricing category (the one it is charged under, which is the policy default where none is assigned or the assigned one has no multiplier), the category as assigned (`assigned_category`) and net credits granted. Whole list, no parameters; filtering by balance is left to the UI | `hub_admin` | Built (`accounting-service` PR #67, merged 2026-11-02). Since T16 each row also carries `allowance`, `allowance_source`, `status` and `status_since` |
 | GET | `/api/accounting/usage-data` | – | Usage across every workspace. Same query as the workspace usage read; `?time-aggregation=day&group-by=workspace` gives one series per workspace | `hub_admin` | Built (`accounting-service` PR #65, not in the original proposal) |
 
 The proposal paired `/api/admin/workspaces` with a per-account usage read. As built, the usage half is served by `GET /api/accounting/usage-data` on its own. To drill down to one workspace, the UI sends the same parameters to `GET /api/workspaces/:id/accounting/usage-data`.
@@ -97,10 +97,14 @@ The billing backend is `accounting-service`, with routes in `accounting_service/
 | GET | `/api/workspaces/:id/accounting/usage-data` | – | Usage for the workspace, with `credits` beside `quantity`. Takes `start`, `end`, `limit`, `after`, `time-aggregation` (`day`, `week`, `month`, `quarter`), `user`, `sku` and `group-by` | Any member | Built. This is what the Usage page calls |
 | GET | `/api/workspaces/:id/accounting/ledger/:transaction` | – | One credit transaction and, for a charge, the arithmetic behind it | Any member | Built (not in the original proposal) |
 | GET | `/api/accounting/skus`, `/api/accounting/skus/:sku`, `/api/accounting/prices` | – | Billing items, and the credits per unit for each SKU | Any signed-in user | Built (not in the original proposal) |
-| GET | `/api/workspaces/:id/accounting/balance` | – | Workspace's current credit balance, for the Credits page | Any member | Built |
+| GET | `/api/workspaces/:id/accounting/balance` | – | Workspace's current credit balance, for the Credits page | Any member | Built. Since T16 it also carries `allowance`, `allowance_source`, `status` (`in_credit`, `in_allowance` or `overdrawn`) and `status_since` |
 | POST | `/api/workspaces/:id/accounting/balance` | `{ amount: number }` | Tops up/grants credits to the workspace | `hub_admin` only | Not built. Grants are made with the `billing-admin grant` command-line tool |
-| GET/PUT | `/api/workspaces/:id/accounting/budget` | `{ enabled: boolean, defaultUserThreshold: number, workspaceThreshold: number }` | Reads/sets one combined spending limit covering CPU + GPU together, matching the Budget page's single "compute" number, plus the default per-user threshold and whether per-user budgets are switched on | Owner | Not built |
-| GET/PUT | `/api/workspaces/:id/accounting/budget/users` / `.../budget/users/:username` | `{ username, threshold, alertsEnabled }` | Lists/sets per-user budget overrides, same combined-number shape as the row above | Owner | Not built |
+| GET/PUT | `/api/workspaces/:id/accounting/budget` | `{ enabled: boolean, defaultUserThreshold: number, workspaceThreshold: number }` | Reads/sets one combined spending limit covering CPU + GPU together, matching the Budget page's single "compute" number, plus the default per-user threshold and whether per-user budgets are switched on | Owner | Not built. Deferred to a separate budget feature (D5). T16 built the allowance instead (next rows) |
+| GET/PUT | `/api/workspaces/:id/accounting/budget/users` / `.../budget/users/:username` | `{ username, threshold, alertsEnabled }` | Lists/sets per-user budget overrides, same combined-number shape as the row above | Owner | Not built. Deferred with the row above |
+| GET | `/api/workspaces/:id/accounting/allowance` | – | How far below zero the workspace's balance may go before it is overdrawn: `{ allowance, source }`. `allowance` is a decimal string, or `null` when unlimited. `source` is `default` or `override` | Any member | Built (T16, not in the original proposal) |
+| PUT | `/api/workspaces/:id/accounting/allowance` | `{ allowance: string \| null, reason: string }` | Sets the workspace's override. `null` sets it to unlimited. Records the caller as the actor | `hub_admin` | Built (T16) |
+| DELETE | `/api/workspaces/:id/accounting/allowance?reason=...` | – | Removes the override, so the workspace has the default again. 404 if it has none | `hub_admin` | Built (T16) |
+| GET/PUT | `/api/accounting/allowance/default` | `{ allowance: string, reason: string }` (PUT) | Reads or sets the default allowance, which may not be unlimited. Seeded at 100 | Any signed-in user (GET); `hub_admin` (PUT) | Built (T16) |
 
 ## Other endpoints the UI calls
 
@@ -124,4 +128,4 @@ Not yet resolved — flagging here rather than cluttering the tables above.
   only the owner, or any admin? Answered as built: the owner or any admin.
 - **Dask/GPU integrations** — who can enable them: just `hub_admin` for now, or eventually workspace owners/admins too?
 - **Visibility changes** — who can change the visibility of a workspace's files, workflows, or catalogue data: owner, admin, or any member?
-- **Budget overrides** — who can view or set per-user budget overrides: only the owner, or any admin?
+- **Budget overrides** — who can view or set per-user budget overrides: only the owner, or any admin? Deferred with the budget feature (D5).
